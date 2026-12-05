@@ -4,10 +4,9 @@
 
 ## Setup
 
-Use Linux x86-64 and one NVIDIA GPU with BF16 support.
-The reference GPU is an RTX 5090 (32 GB); the NVIDIA driver must support CUDA 12.8.
-Install [uv](https://docs.astral.sh/uv/getting-started/installation/) if needed;
-it supplies Python 3.12 when creating the environment below.
+Use Linux x86-64 and one NVIDIA GPU with BF16 support. The reference GPU is an RTX 5090 with 32 GB of memory. The NVIDIA driver must support CUDA 12.8.
+
+Install [uv](https://docs.astral.sh/uv/getting-started/installation/) if needed. It supplies Python 3.12 when creating the environment below.
 
 ```bash
 git clone https://github.com/FalconLi/thinking-router.git
@@ -17,68 +16,62 @@ source .venv/bin/activate
 uv pip install -r requirements-gpu.lock
 uv pip install --no-deps --no-build-isolation -e .
 
-# Optional: display GPU usage and running processes to help choose a GPU.
-nvidia-smi
-
-# Select physical GPU 0; this program will refer to it as cuda:0.
+# Select physical GPU 0. The program will refer to it as cuda:0.
 export CUDA_VISIBLE_DEVICES=0
-# Optional: limit OpenMP CPU workers to four during numerical computations.
+
+# Optional CPU settings for the numerical computations.
 export OMP_NUM_THREADS=4
-# Optional: limit OpenBLAS matrix operations to one CPU thread to avoid excess CPU load.
 export OPENBLAS_NUM_THREADS=1
-
-# Unpack and verify the included GSM8K questions and fixed splits into data/.
-python -m routing_project.prepare_data
-
-# Download the model and tokenizer to this machine, normally ~/.cache/huggingface/hub/.
-# The revision fixes the exact Qwen3-1.7B version used by the experiments.
-hf download Qwen/Qwen3-1.7B --revision 70d244cc86ccca08cf5af4e1e306ecf908b1ad5e
-# Optional after download: load local files without contacting Hugging Face.
-export HF_HUB_OFFLINE=1
 ```
 
-`datasets/gsm8k.tar.gz` includes 2,000 training, 500 validation, and 1,319 test
-questions from `openai/gsm8k`, plus the fixed training subsets and 100-question
-timing subset.
+Unpack and verify the included GSM8K questions and fixed splits:
 
-## Reproduce E1–E4
+```bash
+python -m routing_project.prepare_data --config configs/experiment.yaml
+```
 
-Run in a persistent terminal with the GPU reserved for the run:
+Download the pinned model used by the GSM8K study:
+
+```bash
+hf download Qwen/Qwen3-1.7B --revision 70d244cc86ccca08cf5af4e1e306ecf908b1ad5e
+```
+
+## Reproduce the GSM8K study
+
+Reserve the GPU for the run and execute:
 
 ```bash
 python -u scripts/run_experiments.py --session session-1
 ```
 
-The command generates Qwen responses and prompt features, trains all 32 classifiers,
-selects policies on validation data, freezes them before using test answers, and runs:
+The command generates direct and reasoning responses, extracts prompt features, trains validation-selected classifiers, evaluates routing policies, and measures live latency. Rerun the same command after an interruption to reuse completed responses and features. Use a new session name when the latency conditions change. Allow several hours for a full run.
 
-| Experiment | Measurement |
-| --- | --- |
-| E1 | Accuracy and output tokens with thinking always on or always off |
-| E2 | Hidden-state, TF-IDF, question-length, and random routing comparisons |
-| E3 | Classifier performance with 200, 500, 1,000, and 2,000 training questions |
-| E4 | Live latency of always-thinking, never-thinking, hidden-state, and TF-IDF policies |
+The included `datasets/gsm8k.tar.gz` archive contains the questions, fixed splits, and timing subset. Generated questions, responses, features, classifiers, policies, tables, figures, and timing records are written under `data/`, `artifacts/`, and `results/`, all of which are ignored by Git.
 
-To run the two stages separately:
+## Reproduce the cross-model and cross-dataset study
+
+The generalization study evaluates Qwen3-1.7B, SmolLM3-3B, and Qwen3-4B on GSM8K, ARC-Challenge, and SVAMP. It trains routers on GSM8K, transfers the frozen routers to the other tasks and models, and also fits routers for the cells with training data on the target model.
+
+Download the additional pinned models before preparing the study:
 
 ```bash
-python -u scripts/run_experiments.py --experiments e1-e3
-python -u scripts/run_experiments.py --experiments e4 --session session-1
+hf download HuggingFaceTB/SmolLM3-3B --revision a07cc9a04f16550a088caea529712d1d335b0ac1
+hf download Qwen/Qwen3-4B --revision 1cfa9a7208912126459214e8b04321603b3df60c
 ```
 
-Rerun the same command after an interruption to reuse completed responses and
-features. Use a new `--session` name if E4 timing conditions change. E4 monitors
-the GPU and stops if another CUDA process appears. Allow several hours for a full
-run.
+The preparation step downloads the pinned ARC-Challenge training split from Hugging Face and uses the validation and test files included in `scripts/generalization_20261119/assets/`. The SVAMP input is included in `datasets/svamp.json` with its checksum recorded by the preparation script.
 
-`configs/experiment.yaml` specifies model/dataset revisions, seeds, sampling,
-training sizes, and evaluation settings. Generated files are grouped by run ID:
+Prepare the fixed inputs and per-cell configurations without generating model responses:
 
-- `data/`: unpacked questions/splits, generated responses, and hidden-state arrays.
-- `artifacts/`: trained classifiers and validation-selected policies.
-- `results/<run_id>/`: CSV tables (`tables/`, `curves/`), PDF/PNG figures (`figures/`),
-  and per-question E4 timings (`raw/`).
+```bash
+python -u scripts/run_generalization.py --prepare-only
+```
 
-These generated directories are ignored by Git. Rebuild tables and figures from
-an existing run with `python -m routing_project.evaluate` and
-`python -m routing_project.make_figures`.
+Start the full detached study in a persistent terminal:
+
+```bash
+nohup python -u scripts/run_generalization.py > generalization.log 2>&1 &
+echo $!
+```
+
+The command resumes completed stages after an interruption. It generates fresh responses for every cell, freezes policies before held-out scoring, evaluates transfer and fitted routers, and records live routing latency.

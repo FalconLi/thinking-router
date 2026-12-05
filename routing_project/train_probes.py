@@ -34,7 +34,7 @@ def make_pipeline_for(feature_type, c, iterations):
     )
 
 
-def train(config):
+def train(config, all_conditions=True):
     if manifest_path(config).exists():
         raise ValueError("Policies already frozen; refusing to retrain this run")
     train_data, validation = load_split(config, "train", paired=False), load_split(config, "validation")
@@ -42,6 +42,8 @@ def train(config):
     id_index = {item: i for i, item in enumerate(train_data["ids"])}
     metadata = []
     for condition, ids in subsets.items():
+        if not all_conditions and not condition.endswith("full"):
+            continue
         order = [id_index[item] for item in ids]
         y = train_data["a_nt"][order]
         for feature_type in ("hidden", "tfidf"):
