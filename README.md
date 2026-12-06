@@ -59,7 +59,7 @@ hf download HuggingFaceTB/SmolLM3-3B --revision a07cc9a04f16550a088caea529712d1d
 hf download Qwen/Qwen3-4B --revision 1cfa9a7208912126459214e8b04321603b3df60c
 ```
 
-The preparation step downloads the pinned ARC-Challenge training split from Hugging Face and uses the validation and test files included in `scripts/generalization_20261119/assets/`. The SVAMP input is included in `datasets/svamp.json` with its checksum recorded by the preparation script.
+All dataset inputs are included under `datasets/`: `gsm8k.tar.gz`, `arc-challenge/` (training, validation, and test parquet files), and `svamp.json`.
 
 Prepare the fixed inputs and per-cell configurations without generating model responses:
 
@@ -75,3 +75,5 @@ echo $!
 ```
 
 The command resumes completed stages after an interruption. It generates fresh responses for every cell, freezes policies before held-out scoring, evaluates transfer and fitted routers, and records live routing latency.
+
+Prepared questions, responses, and features are written to `data/generalization/`, trained classifiers and policies to `artifacts/generalization/`, and configurations, progress, tables, and figures to `results/generalization/`. The completed run is bundled in `results/generalization.tar.gz`.

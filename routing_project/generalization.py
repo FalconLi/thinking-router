@@ -44,8 +44,12 @@ from .storage import (
 )
 from .train_probes import train
 
-ROOT = Path("results/generalization-formal-20261119")
-SESSION = "rr-generalization-formal-20261119"
+ROOT = Path("results/generalization")
+DATA_ROOT = Path("data/generalization")
+ARTIFACT_ROOT = Path("artifacts/generalization")
+ARC_ROOT = Path("datasets/arc-challenge")
+ARCHIVE = Path("results/generalization.tar.gz")
+SESSION = "generalization"
 MODELS = {
     "qwen": ("Qwen/Qwen3-1.7B", "70d244cc86ccca08cf5af4e1e306ecf908b1ad5e"),
     "smol": ("HuggingFaceTB/SmolLM3-3B", "a07cc9a04f16550a088caea529712d1d335b0ac1"),
@@ -114,7 +118,7 @@ def global_gate():
 
 
 def write_questions(dataset, splits):
-    base = ROOT / "data" / dataset
+    base = DATA_ROOT / dataset
     for split, rows in splits.items():
         ids = [r["id"] for r in rows]
         if len(ids) != len(set(ids)):
@@ -139,7 +143,6 @@ def write_questions(dataset, splits):
 def prepare(preflight=True):
     """Prepare immutable data/configs without decoding any test response."""
     import pyarrow.parquet as pq
-    from huggingface_hub import hf_hub_download
     from transformers import AutoConfig, AutoTokenizer
 
     if (ROOT / "batch_manifest.json").exists():
@@ -159,17 +162,7 @@ def prepare(preflight=True):
     assert [len(gsm[k]) for k in ("train", "validation", "test")] == [1000, 299, 1319]
     arc = {}
     for split, count in (("train", 1119), ("validation", 299), ("test", 1172)):
-        path = (
-            hf_hub_download(
-                "allenai/ai2_arc",
-                "ARC-Challenge/train-00000-of-00001.parquet",
-                repo_type="dataset",
-                revision=ARC_REV,
-                local_files_only=False,
-            )
-            if split == "train"
-            else (f"scripts/generalization_20261119/assets/arc-{split}.parquet")
-        )
+        path = ARC_ROOT / f"{split}.parquet"
         raw = pq.read_table(path).to_pylist()
         assert len(raw) == count
         if split == "train":
@@ -237,9 +230,9 @@ def prepare(preflight=True):
             transfer_only=dataset == "svamp",
             reuse_pilots=False,
             paths={
-                "data": str(ROOT / "data" / dataset),
-                "artifacts": str(ROOT / "artifacts"),
-                "results": str(ROOT / "results"),
+                "data": str(DATA_ROOT / dataset),
+                "artifacts": str(ARTIFACT_ROOT),
+                "results": str(ROOT),
             },
             features={"batch_size": 1, "supplementary_layers": False},
             data={
@@ -281,8 +274,8 @@ def prepare(preflight=True):
         "datasets/svamp.json",
     ]
     files += [str(p) for p in (ROOT / "configs").glob("*.json")]
-    files += [str(p) for p in (ROOT / "data").rglob("*") if p.is_file()]
-    files += [str(p) for p in Path("scripts/generalization_20261119/assets").glob("*.parquet")]
+    files += [str(p) for p in DATA_ROOT.rglob("*") if p.is_file()]
+    files += [str(p) for p in ARC_ROOT.glob("*.parquet")]
     pin(
         ROOT / "batch_manifest.json",
         {
@@ -302,6 +295,7 @@ def prepare(preflight=True):
 
 
 def fix_template(model, tokenizer):
+    # Pin the template clock to reproduce the prompt used in the experiments.
     if model == "smol":
         tokenizer.chat_template = tokenizer.chat_template.replace(
             'strftime_now("%d %B %Y")', '"19 November 2026"'
@@ -384,11 +378,6 @@ def validate_cached(config, row, mode, cached, tokenizer):
     assert cached["seed"] == response_seed(config, row, mode)
     assert cached["prompt_hash"] == canonical_hash(prompt)
     assert cached["config_hash"] == config["run_id"]
-
-
-def pilot_records(config, split, mode):
-    """The project owner explicitly requested all formal responses be generated fresh."""
-    return {}
 
 
 def generate(config, split, modes, backend):
@@ -837,10 +826,11 @@ def report_and_archive(configs):
     plt.close(fig)
     paths = [
         p
-        for p in ROOT.rglob("*")
+        for directory in (ROOT, DATA_ROOT, ARTIFACT_ROOT)
+        for p in directory.rglob("*")
         if p.is_file()
         and not p.name.endswith(".lock")
-        and p.name not in {"status.json", "formal.log", "artifact_manifest.json"}
+        and p.name not in {"status.json", "generalization.log", "artifact_manifest.json"}
     ]
     external = set(read_json(ROOT / "batch_manifest.json")["files"]) | set(
         read_json(ROOT / "policy_freeze.json")["files"]
@@ -848,13 +838,13 @@ def report_and_archive(configs):
     paths = sorted({*paths, *(Path(p) for p in external)})
     manifest = {str(p): file_hash(p) for p in paths}
     write_json(ROOT / "artifact_manifest.json", {"created_at": timestamp(), "files": manifest})
-    archive = Path("exports/generalization-formal-20261119.tar.gz")
+    archive = ARCHIVE
     archive.parent.mkdir(exist_ok=True)
     with tarfile.open(archive, "w:gz") as bundle:
         for path in [*paths, ROOT / "artifact_manifest.json"]:
             bundle.add(path, arcname=str(path))
     write_json(
-        archive.with_suffix(".tar.gz.manifest.json"), {"archive": str(archive), "sha256": file_hash(archive)}
+        archive.with_name(archive.name + ".manifest.json"), {"archive": str(archive), "sha256": file_hash(archive)}
     )
 
 
@@ -934,17 +924,6 @@ def run():
     report_and_archive(configs)
     STATE.update(state="COMPLETE", stage="complete", completed_utc=timestamp(), updated_utc=timestamp())
     write_json(ROOT / "status.json", STATE)
-    registry_path = Path("results/registry.json")
-    if registry_path.exists():
-        registry = read_json(registry_path)
-        for entry in registry.get("runs", []):
-            if entry.get("run_id") == ROOT.name:
-                entry.update(
-                    status="complete",
-                    completed_utc=STATE["completed_utc"],
-                    archive="exports/generalization-formal-20261119.tar.gz",
-                )
-        write_json(registry_path, registry)
 
 
 def main():
@@ -952,7 +931,7 @@ def main():
     parser.add_argument("--prepare-only", action="store_true")
     args = parser.parse_args()
     ROOT.mkdir(parents=True, exist_ok=True)
-    with writer_lock(ROOT / "formal_job"):
+    with writer_lock(ROOT / "job"):
         try:
             if args.prepare_only:
                 configs = prepare(preflight=False)
