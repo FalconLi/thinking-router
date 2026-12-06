@@ -24,7 +24,7 @@ def make_figures(config):
             fig.savefig(destination / f"{name}.{extension}", dpi=170, bbox_inches="tight")
         plt.close(fig)
 
-    endpoints_path = root / "tables/e1_endpoints.csv"
+    endpoints_path = root / "tables/generation_modes.csv"
     if endpoints_path.exists():
         endpoints = pd.read_csv(endpoints_path)
         endpoints = endpoints[endpoints.method != "oracle"]
@@ -43,11 +43,11 @@ def make_figures(config):
                 color=["#1665ad", "#e07a19"],
             )
             ax.set_ylabel(label)
-        save(fig, "e1_mode_tradeoff", "Two generation modes")
-    curves_path = root / "curves/e2_routing_curves.csv"
+        save(fig, "generation_modes", "Two generation modes")
+    curves_path = root / "curves/routing_curves.csv"
     if curves_path.exists():
         curves = pd.read_csv(curves_path)
-        selected = pd.read_csv(root / "tables/e2_selected_policies.csv")
+        selected = pd.read_csv(root / "tables/selected_policies.csv")
         fig, ax = plt.subplots(figsize=(8, 5))
         for method, group in curves.groupby("method"):
             group = group.sort_values("mean_tokens")
@@ -77,8 +77,8 @@ def make_figures(config):
                 )
         ax.set(xlabel="Mean generated tokens", ylabel="Answer accuracy")
         ax.legend()
-        save(fig, "e2_accuracy_tokens", "Routing trade-off; marked policies selected on validation")
-    learning_path = root / "tables/e3_learning_curve_summary.csv"
+        save(fig, "routing_tradeoff", "Routing trade-off; marked policies selected on validation")
+    learning_path = root / "tables/learning_curve_summary.csv"
     if learning_path.exists():
         learning = pd.read_csv(learning_path)
         fig, axes = plt.subplots(1, 3, figsize=(13, 4))
@@ -111,15 +111,15 @@ def make_figures(config):
             ax.set_xticks(
                 sorted(learning.training_size.unique()), labels=sorted(learning.training_size.unique())
             )
-        selected_path = root / "tables/e2_selected_policies.csv"
+        selected_path = root / "tables/selected_policies.csv"
         if selected_path.exists():
             selected = pd.read_csv(selected_path).set_index("method")
             axes[1].axhline(selected.loc["always_thinking", "accuracy"], color="grey", linestyle="--")
             if "auroc" in selected:
                 axes[0].axhline(selected.loc["length", "auroc"], color=COLORS["length"], linestyle="--")
         axes[0].legend()
-        save(fig, "e3_data_efficiency", "Error bars: subset SD; full pool: test bootstrap 95% CI")
-    latency_path = root / "tables/e4_latency_summary.csv"
+        save(fig, "training_data_efficiency", "Error bars: subset SD; full pool: test bootstrap 95% CI")
+    latency_path = root / "tables/latency_summary.csv"
     if latency_path.exists():
         frame = pd.read_csv(latency_path)
         fig, ax = plt.subplots(figsize=(8, 4))
@@ -128,7 +128,7 @@ def make_figures(config):
         ax.bar(frame.method, frame.mean_generation_seconds, bottom=routing, label="Generation")
         ax.set_ylabel("Mean end-to-end seconds")
         ax.legend()
-        save(fig, "e4_runtime", "Live execution, including routing overhead")
+        save(fig, "runtime", "Live execution, including routing overhead")
     print({"figures": str(destination)})
 
 

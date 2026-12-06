@@ -1,4 +1,4 @@
-"""E4: four live policies on a prespecified subset; needs uncontended CUDA capacity."""
+"""Measure four live policies on a fixed subset using an uncontended GPU."""
 
 import numpy as np
 import pandas as pd
@@ -23,10 +23,10 @@ def main():
     from .backends import HFBackend
 
     backend = HFBackend(config)
-    path = run_location(config, "results", "raw", f"e4_{args.session}.jsonl")
+    path = run_location(config, "results", "raw", f"latency_{args.session}.jsonl")
     import torch
 
-    metadata_path = run_location(config, "results", "e4_sessions", f"{args.session}.json")
+    metadata_path = run_location(config, "results", "latency_sessions", f"{args.session}.json")
     metadata = {
         "run_id": config["run_id"],
         "session": args.session,
@@ -66,7 +66,7 @@ def main():
     compact = frame.drop(
         columns=["raw_output", "generated_token_ids", "thinking_segment", "final_answer_segment"]
     )
-    save_table(config, "e4_latency_per_question", compact)
+    save_table(config, "latency_per_question", compact)
     ids = [r["id"] for r in questions(config, "latency")]
     pivot = frame.pivot(index="id", columns="method", values="end_to_end_seconds").loc[ids]
     if pivot.isna().any().any():
@@ -97,7 +97,7 @@ def main():
                 "speedup_ci_high": high,
             }
         )
-    save_table(config, "e4_latency_summary", summary)
+    save_table(config, "latency_summary", summary)
 
 
 if __name__ == "__main__":

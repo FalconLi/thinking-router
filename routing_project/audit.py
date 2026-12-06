@@ -1,4 +1,4 @@
-"""Check prepared splits or complete formal artifacts and save a machine-readable audit."""
+"""Check prepared splits or completed experiment artifacts and save a machine-readable audit."""
 
 from .config import load_config, location, parser, run_location
 from .experiment_data import load_split
@@ -6,7 +6,7 @@ from .prepare_data import questions, verify_inputs
 from .storage import read_json, timestamp, verify_manifest, write_json
 
 
-def audit(config, formal=False):
+def audit(config, complete=False):
     verify_inputs(config)
     split_ids = {
         split: read_json(location(config, "data", "splits", f"{split}.json"))
@@ -29,12 +29,12 @@ def audit(config, formal=False):
     report = {
         "run_id": config["run_id"],
         "checked_at": timestamp(),
-        "stage": "formal" if formal else "prepared",
+        "stage": "complete" if complete else "prepared",
         "status": "passed",
         "counts": {name: len(ids) for name, ids in split_ids.items()},
         "dataset_revision": config["dataset"]["revision"],
     }
-    if formal:
+    if complete:
         verify_manifest(config)
         total_responses, total_features = 0, 0
         for split in ("train", "validation", "test"):
@@ -50,9 +50,9 @@ def audit(config, formal=False):
 
 def main():
     ap = parser(__doc__)
-    ap.add_argument("--formal", action="store_true")
+    ap.add_argument("--complete", action="store_true")
     args = ap.parse_args()
-    audit(load_config(args.config), args.formal)
+    audit(load_config(args.config), args.complete)
 
 
 if __name__ == "__main__":

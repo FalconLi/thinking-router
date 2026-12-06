@@ -28,7 +28,9 @@ class Policy:
         if self.kind == "never_thinking":
             return "nonthinking"
         if self.kind == "random":
-            raise ValueError("Random live routing requires an explicit RNG; not an E4 policy")
+            raise ValueError(
+                "Random live routing requires an explicit RNG; not included in the latency benchmark"
+            )
         return "nonthinking" if score >= self.threshold else "thinking"
 
 

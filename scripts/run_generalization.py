@@ -2,6 +2,5 @@
 
 from routing_project.generalization import main
 
-
 if __name__ == "__main__":
     main()

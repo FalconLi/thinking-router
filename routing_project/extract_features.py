@@ -9,16 +9,11 @@ from .prepare_data import questions
 from .storage import verify_manifest
 
 
-def main():
-    ap = parser(__doc__)
-    ap.add_argument("--splits", nargs="+", required=True, choices=["train", "validation", "test"])
-    args = ap.parse_args()
-    config = load_config(args.config)
-    require_specification(config)
-    if "test" in args.splits:
+def extract(config, splits):
+    if "test" in splits:
         verify_manifest(config)
     tokenizer, model = None, None
-    for split in args.splits:
+    for split in splits:
         rows = questions(config, split)
         ids = [row["id"] for row in rows]
         if feature_path(config, split).exists():
@@ -57,6 +52,15 @@ def main():
             },
         )
         print({"split": split, "completed": len(ids), "output": str(feature_path(config, split))})
+
+
+def main():
+    ap = parser(__doc__)
+    ap.add_argument("--splits", nargs="+", required=True, choices=["train", "validation", "test"])
+    args = ap.parse_args()
+    config = load_config(args.config)
+    require_specification(config)
+    extract(config, args.splits)
 
 
 if __name__ == "__main__":

@@ -38,19 +38,25 @@ hf download Qwen/Qwen3-1.7B --revision 70d244cc86ccca08cf5af4e1e306ecf908b1ad5e
 
 ## Reproduce the GSM8K study
 
+Check model loading, both generation modes, and feature extraction on one question:
+
+```bash
+python -u scripts/run_experiments.py --smoke-test
+```
+
 Reserve the GPU for the run and execute:
 
 ```bash
 python -u scripts/run_experiments.py --session session-1
 ```
 
-The command generates direct and reasoning responses, extracts prompt features, trains validation-selected classifiers, evaluates routing policies, and measures live latency. Rerun the same command after an interruption to reuse completed responses and features. Use a new session name when the latency conditions change. Allow several hours for a full run.
+The command generates direct and reasoning responses, extracts prompt features, trains validation-selected classifiers, evaluates routing policies, and measures live latency. Use `--stage cached` to run the cached evaluations separately, or `--stage latency --session session-1` to measure latency after policies have been trained. Rerun the same command after an interruption to reuse completed responses and features. Use a new session name when the latency conditions change. Allow several hours for a full run.
 
 The included `datasets/gsm8k.tar.gz` archive contains the questions, fixed splits, and timing subset. Generated questions, responses, features, classifiers, policies, tables, figures, and timing records are written under `data/`, `artifacts/`, and `results/`, all of which are ignored by Git.
 
 ## Reproduce the cross-model and cross-dataset study
 
-The generalization study evaluates Qwen3-1.7B, SmolLM3-3B, and Qwen3-4B on GSM8K, ARC-Challenge, and SVAMP. It trains routers on GSM8K, transfers the frozen routers to the other tasks and models, and also fits routers for the cells with training data on the target model.
+The generalization study adds the eight model and dataset combinations beyond Qwen3-1.7B on GSM8K. It transfers frozen routers and fits new routers on GSM8K and ARC-Challenge. SVAMP uses the corresponding GSM8K routers. The original Qwen3-1.7B source router uses 2,000 training and 500 validation questions. The command reuses it if available, or trains it automatically from the included inputs.
 
 Download the additional pinned models before preparing the study:
 
@@ -67,7 +73,13 @@ Prepare the fixed inputs and per-cell configurations without generating model re
 python -u scripts/run_generalization.py --prepare-only
 ```
 
-Start the full detached study in a persistent terminal:
+Check all three models on one question from each dataset, with a 64-token limit per generation:
+
+```bash
+python -u scripts/run_generalization.py --smoke-test
+```
+
+Start the full study detached:
 
 ```bash
 nohup python -u scripts/run_generalization.py > generalization.log 2>&1 &
@@ -77,3 +89,5 @@ echo $!
 The command resumes completed stages after an interruption. It generates fresh responses for every cell, freezes policies before held-out scoring, evaluates transfer and fitted routers, and records live routing latency.
 
 Prepared questions, responses, and features are written to `data/generalization/`, trained classifiers and policies to `artifacts/generalization/`, and configurations, progress, tables, and figures to `results/generalization/`. The completed run is bundled in `results/generalization.tar.gz`.
+
+Check progress with `tail -f generalization.log` or read `results/generalization/status.json`. Run the same command to resume an interrupted study.

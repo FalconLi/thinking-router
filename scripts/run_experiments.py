@@ -1,4 +1,4 @@
-"""Run E1–E4 in order, resuming caches and protecting validation-selected policies."""
+"""Run the GSM8K study, resuming caches and protecting validation-selected policies."""
 
 import argparse
 import os
@@ -9,6 +9,7 @@ import threading
 from pathlib import Path
 
 from routing_project.config import environment, load_config, run_location
+from routing_project.gpu import gpu_processes, selected_gpu
 from routing_project.prepare_data import verify_inputs
 from routing_project.storage import (
     file_hash,
@@ -21,49 +22,9 @@ from routing_project.storage import (
 )
 
 
-def gpu_processes(gpu_uuid):
-    output = subprocess.check_output(
-        ["nvidia-smi", "--query-compute-apps=gpu_uuid,pid", "--format=csv,noheader,nounits"],
-        text=True,
-        timeout=10,
-    )
-    return [
-        {"gpu_uuid": fields[0].strip(), "pid": int(fields[1])}
-        for line in output.splitlines()
-        if len(fields := line.split(",")) == 2 and fields[0].strip() == gpu_uuid
-    ]
-
-
-def selected_gpu():
-    device = os.environ.get("CUDA_VISIBLE_DEVICES", "")
-    if not device or "," in device:
-        raise ValueError("Set CUDA_VISIBLE_DEVICES to one allocated GPU index or UUID")
-    gpu_uuid = subprocess.check_output(
-        ["nvidia-smi", "--id", device, "--query-gpu=uuid", "--format=csv,noheader"],
-        text=True,
-        timeout=10,
-    ).strip()
-    if len(gpu_uuid.splitlines()) != 1:
-        raise RuntimeError("Expected one selected GPU")
-    if processes := gpu_processes(gpu_uuid):
-        raise RuntimeError(f"Selected GPU is occupied: {processes}")
-    # The check runs in a child so the launcher holds no CUDA context during E4.
-    subprocess.run(
-        [
-            sys.executable,
-            "-c",
-            "import torch; assert torch.cuda.is_available(), 'CUDA unavailable'; "
-            "assert torch.cuda.is_bf16_supported(), 'BF16 support required'; "
-            "print({'gpu': torch.cuda.get_device_name(0), 'torch': torch.__version__})",
-        ],
-        check=True,
-    )
-    return gpu_uuid
-
-
 def run_latency(command, gpu_uuid, report_path):
     if processes := gpu_processes(gpu_uuid):
-        raise RuntimeError(f"E4 requires a quiet GPU: {processes}")
+        raise RuntimeError(f"Latency measurement requires a quiet GPU: {processes}")
     monitoring = {"gpu_uuid": gpu_uuid, "started_at": timestamp(), "samples": [], "errors": []}
     stop = threading.Event()
     process = subprocess.Popen(command)
@@ -100,14 +61,19 @@ def run_latency(command, gpu_uuid, report_path):
         )
         write_json(report_path, monitoring)
     if code or not monitoring["uncontended_in_samples"]:
-        raise RuntimeError("E4 interrupted or GPU contention detected; retry with a new --session name")
+        raise RuntimeError(
+            "Latency measurement interrupted or GPU contention detected; retry with a new --session name"
+        )
 
 
 def main():
     parser = argparse.ArgumentParser(__doc__)
     parser.add_argument("--config", default="configs/experiment.yaml")
-    parser.add_argument("--experiments", choices=["all", "e1-e3", "e4"], default="all")
-    parser.add_argument("--session", default="session-1", help="Name for this E4 timing allocation")
+    parser.add_argument("--stage", choices=["all", "cached", "latency"], default="all")
+    parser.add_argument("--session", default="session-1", help="Name for this latency session")
+    parser.add_argument(
+        "--smoke-test", action="store_true", help="Check model generation and features on one question"
+    )
     args = parser.parse_args()
     if not args.session.replace("-", "").replace("_", "").isalnum():
         parser.error("Session must contain only letters, digits, hyphens, or underscores")
@@ -115,6 +81,11 @@ def main():
     root = Path(config["_root"])
     os.chdir(root)
     verify_inputs(config)
+    if args.smoke_test:
+        from routing_project.smoke import check_gsm8k
+
+        check_gsm8k(config)
+        return
     output = run_location(config, "results")
     state_path = output / "progress.json"
     state = {"run_id": config["run_id"], "session": args.session, "completed_stages": []}
@@ -170,10 +141,10 @@ def main():
         try:
             if manifest_path(config).exists():
                 verify_manifest(config)
-            elif args.experiments == "e4":
-                raise ValueError("Run E1–E3 to train and freeze the policies before E4")
+            elif args.stage == "latency":
+                raise ValueError("Run --stage cached to train and freeze policies before measuring latency")
             gpu_uuid = selected_gpu()
-            if args.experiments in ("all", "e1-e3"):
+            if args.stage in ("all", "cached"):
                 run("input_check", "audit")
                 if not manifest_path(config).exists():
                     run("training_generation", "run_modes", "--split", "train", "--modes", "nonthinking")
@@ -191,18 +162,18 @@ def main():
                     run("policy_freeze", "select_policies")
                 run("test_generation", "run_modes", "--split", "test", "--modes", "nonthinking", "thinking")
                 run("test_features", "extract_features", "--splits", "test")
-                run("formal_audit", "audit", "--formal")
-                run("e1_e3", "evaluate")
+                run("completed_artifact_check", "audit", "--complete")
+                run("evaluation", "evaluate")
                 run("figures", "make_figures")
-            if args.experiments in ("all", "e4"):
+            if args.stage in ("all", "latency"):
                 verify_manifest(config)
-                record("e4", "running")
+                record("latency", "running")
                 run_latency(
                     command("benchmark_latency", "--session", args.session),
                     gpu_uuid,
-                    output / "e4_sessions" / f"{args.session}_gpu_monitor.json",
+                    output / "latency_sessions" / f"{args.session}_gpu_monitor.json",
                 )
-                record("e4", "complete")
+                record("latency", "complete")
                 run("figures", "make_figures")
             record("finished", "complete")
             print({"results": str(output)}, flush=True)

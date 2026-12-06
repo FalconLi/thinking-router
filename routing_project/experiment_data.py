@@ -1,4 +1,4 @@
-"""Strictly aligned cached responses and features shared by E1–E3."""
+"""Strictly aligned cached responses and features shared by cached evaluations."""
 
 import numpy as np
 

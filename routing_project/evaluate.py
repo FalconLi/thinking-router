@@ -1,4 +1,4 @@
-"""Reproduce E1–E3 from the frozen cache without loading a language model."""
+"""Reproduce mode, routing, and training-size comparisons from the frozen cache without loading a language model."""
 
 import numpy as np
 import pandas as pd
@@ -28,7 +28,7 @@ def quality_metrics(data, weights):
     }
 
 
-def evaluate(config, experiments=("e1", "e2", "e3")):
+def evaluate(config, analyses=("modes", "routing", "learning-curve")):
     verify_manifest(config)
     data = load_split(config, "test")
     n = len(data["ids"])
@@ -73,9 +73,9 @@ def evaluate(config, experiments=("e1", "e2", "e3")):
         for nt in (0, 1)
         for t in (0, 1)
     ]
-    if "e1" in experiments:
-        save_table(config, "e1_endpoints", endpoints)
-        save_table(config, "e1_paired_outcomes", paired)
+    if "modes" in analyses:
+        save_table(config, "generation_modes", endpoints)
+        save_table(config, "paired_outcomes", paired)
     learning = []
     for policy in selected:
         method, key = policy["feature_type"], policy["id"]
@@ -130,18 +130,18 @@ def evaluate(config, experiments=("e1", "e2", "e3")):
                         )
         if primary and method in {"hidden", "tfidf"}:
             learning.append(row)
-    if "e2" in experiments:
+    if "routing" in analyses:
         primary_rows = [row for row in point_rows if row["primary"]]
-        save_table(config, "e2_selected_policies", primary_rows)
-        save_table(config, "e2_tolerance_sensitivity", point_rows)
-        save_table(config, "e2_fixed_fraction", fixed)
-        save_table(config, "e2_routing_curves", curves)
+        save_table(config, "selected_policies", primary_rows)
+        save_table(config, "tolerance_sensitivity", point_rows)
+        save_table(config, "fixed_fraction", fixed)
+        save_table(config, "routing_curves", curves)
         auc_rows = [
             {k: row[k] for k in row if k in {"method", "training_size"} or k.startswith("auroc")}
             for row in primary_rows
             if "auroc" in row
         ]
-        save_table(config, "e2_score_auroc", auc_rows)
+        save_table(config, "score_auroc", auc_rows)
         differences = []
         point_by_method = {r["method"]: r for r in primary_rows}
         for baseline in ("tfidf", "length"):
@@ -163,7 +163,7 @@ def evaluate(config, experiments=("e1", "e2", "e3")):
                         "excludes_zero": bool(low > 0 or high < 0),
                     }
                 )
-        save_table(config, "e2_paired_differences", differences)
+        save_table(config, "paired_differences", differences)
         # Save aligned per-question outcomes and routing decisions for further analysis.
         question_rows = []
         main_policies = [p for p in selected if p["primary"] and p["training_size"] in (0, full_size)]
@@ -181,9 +181,9 @@ def evaluate(config, experiments=("e1", "e2", "e3")):
                 row[f"{name}_score"] = score_cache[p["id"]][i]
                 row[f"{name}_nonthinking_weight"] = decisions[name][i]
             question_rows.append(row)
-        save_table(config, "e2_per_question", question_rows)
-    if "e3" in experiments:
-        save_table(config, "e3_learning_curve_runs", learning)
+        save_table(config, "routing_per_question", question_rows)
+    if "learning-curve" in analyses:
+        save_table(config, "learning_curve_runs", learning)
         frame = pd.DataFrame(learning)
         summaries = []
         for (method, size), group in frame.groupby(["method", "training_size"]):
@@ -203,28 +203,33 @@ def evaluate(config, experiments=("e1", "e2", "e3")):
                     for suffix in ("ci_low", "ci_high"):
                         row[f"{metric}_{suffix}"] = group.iloc[0].get(f"{metric}_{suffix}", float("nan"))
             summaries.append(row)
-        save_table(config, "e3_learning_curve_summary", summaries)
+        save_table(config, "learning_curve_summary", summaries)
     write_json(
         run_location(config, "results", "evaluation_manifest.json"),
         {
             "run_id": config["run_id"],
-            "experiments": list(experiments),
+            "analyses": list(analyses),
             "test_questions": n,
             "bootstrap": config["statistics"],
             "policy_selection": "validation_only",
             "uncertainty_scope": "fixed fitted policies; cached response question sampling only",
         },
     )
-    print({"results": str(run_location(config, "results")), "experiments": list(experiments), "questions": n})
+    print({"results": str(run_location(config, "results")), "analyses": list(analyses), "questions": n})
 
 
 def main():
     ap = parser(__doc__)
-    ap.add_argument("--experiments", nargs="+", default=["e1", "e2", "e3"], choices=["e1", "e2", "e3"])
+    ap.add_argument(
+        "--analyses",
+        nargs="+",
+        default=["modes", "routing", "learning-curve"],
+        choices=["modes", "routing", "learning-curve"],
+    )
     args = ap.parse_args()
     config = load_config(args.config)
     require_specification(config)
-    evaluate(config, args.experiments)
+    evaluate(config, args.analyses)
 
 
 if __name__ == "__main__":

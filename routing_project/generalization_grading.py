@@ -1,4 +1,4 @@
-"""Versioned extraction for original-prompt generalization experiments."""
+"""Extract explicit conclusions from numeric and multiple-choice responses."""
 
 import re
 
@@ -6,7 +6,7 @@ from .arc_grading import clean
 from .arc_grading import extract_arc_option as extract_arc_option_v1
 from .grading import grade_response, normalize_number
 
-GRADER_VERSION = "original-prompt-extraction-v2"
+GRADER_VERSION = "conclusion-extraction-v2"
 
 
 def extract_arc_option(final_text, choices):

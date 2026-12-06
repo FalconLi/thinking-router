@@ -5,6 +5,7 @@ import copy
 import gc
 import json
 import os
+import signal
 import subprocess
 import tarfile
 import threading
@@ -21,10 +22,11 @@ from .config import canonical_hash, environment, load_config, location, run_id, 
 from .evaluate import evaluate, quality_metrics, save_table
 from .experiment_data import load_features, load_split, save_features
 from .generalization_grading import GRADER_VERSION, grade_generalization_response
+from .gpu import gpu_processes, selected_gpu, selected_gpu_uuid
 from .grading import normalize_number
 from .modeling import PROMPT, build_prompt_ids, common_prefix_ids, seed_for
 from .policies import Policy, choose_policy, nonthinking_weights
-from .prepare_data import questions
+from .prepare_data import questions, verify_inputs
 from .run_modes import cache_path
 from .select_policies import json_finite, policy_dir, scores_for, select
 from .stats import bootstrap_indices, bootstrap_metrics, interval, metrics, with_intervals
@@ -140,7 +142,7 @@ def write_questions(dataset, splits):
     pin(base / "splits/warmup.json", [r["id"] for r in splits["train"][:5]])
 
 
-def prepare(preflight=True):
+def prepare(local_files_only=False):
     """Prepare immutable data/configs without decoding any test response."""
     import pyarrow.parquet as pq
     from transformers import AutoConfig, AutoTokenizer
@@ -148,8 +150,9 @@ def prepare(preflight=True):
     if (ROOT / "batch_manifest.json").exists():
         verify_batch()
         return named_configs()
-    original = load_config("configs/experiment.yaml")
-    assert original["generation"]["max_new_tokens"] == 16384
+    base = load_config("configs/experiment.yaml")
+    verify_inputs(base)
+    assert base["generation"]["max_new_tokens"] == 16384
     all_train = {r["id"]: r for r in read_jsonl("data/questions/train.jsonl")}
     all_val = {r["id"]: r for r in read_jsonl("data/questions/validation.jsonl")}
     train_ids = read_json("data/splits/subsets.json")["n1000_s13"]
@@ -198,20 +201,19 @@ def prepare(preflight=True):
         write_questions(dataset, splits)
     source_hashes = {str(p): file_hash(p) for p in sorted(Path("routing_project").glob("*.py"))}
     dataset_configs = {
-        "gsm8k": original["dataset"],
+        "gsm8k": base["dataset"],
         "arc": {"name": "allenai/ai2_arc", "config": "ARC-Challenge", "revision": ARC_REV},
         "svamp": {"name": "arkilpatel/SVAMP", "revision": SVAMP_REV, "sha256": SVAMP_HASH},
     }
     configs = {}
     for cell in [REFERENCE, *CELLS]:
         model, dataset = cell.split("-")[:2]
-        ntrain = 1000
+        ntrain = base["data"]["train_size"] if cell == "qwen-svamp" else 1000
         config = {
-            k: copy.deepcopy(original[k])
+            k: copy.deepcopy(base[k])
             for k in ("schema_version", "generation", "training", "policy", "statistics")
         }
         config.update(
-            synthetic=False,
             model=dict(zip(("name", "revision"), MODELS[model], strict=True)),
             dataset=dataset_configs[dataset],
             backend="hf",
@@ -223,28 +225,24 @@ def prepare(preflight=True):
             model_key=model,
             dataset_key=dataset,
             template_date="19 November 2026",
-            frozen=True,
             implementation_hash=canonical_hash(source_hashes),
             software=environment(),
-            seed_namespace="original_id" if cell == REFERENCE else dataset,
+            seed_namespace="question_id" if cell == REFERENCE else dataset,
             transfer_only=dataset == "svamp",
-            reuse_pilots=False,
             paths={
                 "data": str(DATA_ROOT / dataset),
                 "artifacts": str(ARTIFACT_ROOT),
                 "results": str(ROOT),
             },
-            features={"batch_size": 1, "supplementary_layers": False},
+            features={"batch_size": 1},
             data={
                 "train_size": ntrain,
                 "validation_size": 299,
                 "test_size": len(datasets[dataset]["test"]),
-                "pilot_size": 25,
                 "warmup_size": 5,
                 "latency_size": 100,
                 "latency_seed": 31415,
             },
-            vllm={"batch_size": 1},
         )
         config["training"].update(sizes=[ntrain], subset_seeds=[13])
         config["run_id"] = run_id(config)
@@ -253,9 +251,9 @@ def prepare(preflight=True):
     # Tokenizer/context preflight covers all held-out inputs without looking at model responses.
     preflight_info = {}
     for model, (repo, revision) in MODELS.items():
-        tokenizer = AutoTokenizer.from_pretrained(repo, revision=revision, local_files_only=preflight)
+        tokenizer = AutoTokenizer.from_pretrained(repo, revision=revision, local_files_only=local_files_only)
         fix_template(model, tokenizer)
-        model_config = AutoConfig.from_pretrained(repo, revision=revision, local_files_only=preflight)
+        model_config = AutoConfig.from_pretrained(repo, revision=revision, local_files_only=local_files_only)
         longest = 0
         for splits in datasets.values():
             for rows in splits.values():
@@ -283,12 +281,15 @@ def prepare(preflight=True):
             "session": SESSION,
             "cells": CELLS,
             "reference": REFERENCE,
-            "generation_total": sum(len(datasets["gsm8k"]["test"]) if c == REFERENCE else len(datasets[c.split("-")[1]]["test"]) for c in CELLS) * 2 + len(datasets["gsm8k"]["test"]) * 2,
+            "generation_total": sum(2 * c["data"]["test_size"] for c in configs.values())
+            + sum(
+                configs[c]["data"]["train_size"] + 2 * configs[c]["data"]["validation_size"] for c in FITTED
+            ),
+            "source_generation_total": base["data"]["train_size"] + 2 * base["data"]["validation_size"],
             "latency_total": len(CELLS) * 400,
             "preflight": preflight_info,
             "files": {p: file_hash(p) for p in files},
-            "pilot_reuse_limit": 0,
-            "protocol": "Original prompt and parser v2; all policies frozen before any new test scoring; HF batch 1",
+            "protocol": "Boxed-answer prompt, conclusion parser v2, frozen policies before test scoring, HF batch 1",
         },
     )
     return configs
@@ -355,8 +356,8 @@ def features(config, split, backend):
 
 
 def response_seed(config, row, mode):
-    key = row["id"] if config["seed_namespace"] == "original_id" else f"{config['dataset_key']}/{row['id']}"
-    return seed_for(key, mode, 2026)
+    key = row["id"] if config["seed_namespace"] == "question_id" else f"{config['dataset_key']}/{row['id']}"
+    return seed_for(key, mode, config["generation"]["base_seed"])
 
 
 def grade(config, tokenizer, row, mode, ids, stops, prompt):
@@ -365,7 +366,7 @@ def grade(config, tokenizer, row, mode, ids, stops, prompt):
         tokenizer,
         row["gold_number"],
         stops,
-        16384,
+        config["generation"]["max_new_tokens"],
         config["dataset_key"],
         choices=row.get("choices"),
         prompt_in_thinking=mode == "thinking" and "<think>" in tokenizer.decode(prompt[-12:]),
@@ -428,7 +429,7 @@ def selected_main(config):
 
 
 def source_gsm(configs, model):
-    return configs[REFERENCE] if model == "qwen" else configs[f"{model}-gsm8k"]
+    return load_config("configs/experiment.yaml") if model == "qwen" else configs[f"{model}-gsm8k"]
 
 
 def freeze_svamp(config, source):
@@ -469,7 +470,7 @@ def freeze_transfers(configs):
     result = {}
     for cell in CELLS:
         target = configs[cell]
-        sources = [("reference_qwen", configs[REFERENCE], "qwen")]
+        sources = [("source_qwen", source_gsm(configs, "qwen"), "qwen")]
         if target["model_key"] != "qwen" and target["dataset_key"] in {"arc", "svamp"}:
             sources.append(("same_model_gsm8k", source_gsm(configs, target["model_key"]), "native"))
         policies = []
@@ -489,7 +490,9 @@ def freeze_transfers(configs):
                 if target["dataset_key"] != "svamp":
                     validation = load_split(target, "validation")
                     scores = score_transfer(configs, target, "validation", policy, reader)
-                    calibrated, _ = choose_policy(validation, scores, p["feature_type"], 0.01)
+                    calibrated, _ = choose_policy(
+                        validation, scores, p["feature_type"], target["policy"]["primary_tolerance"]
+                    )
                     if p.get("status") == "single_class":
                         calibrated = {"kind": "always_thinking"}
                     policies.append(
@@ -518,6 +521,9 @@ def freeze_all(configs):
     for config in configs.values():
         manifest = verify_manifest(config)
         files += [manifest_path(config), *(Path(p) for p in manifest["files"])]
+    source = source_gsm(configs, "qwen")
+    source_manifest = verify_manifest(source)
+    files += [manifest_path(source), *(Path(p) for p in source_manifest["files"])]
     files = sorted({Path(p).resolve().relative_to(Path.cwd()) for p in files})
     pin(
         ROOT / "policy_freeze.json",
@@ -534,7 +540,9 @@ def freeze_all(configs):
 def evaluate_transfers(configs, config):
     global_gate()
     data = load_split(config, "test")
-    indices = bootstrap_indices(len(data["ids"]), 2000, 2027)
+    indices = bootstrap_indices(
+        len(data["ids"]), config["statistics"]["bootstrap_samples"], config["statistics"]["bootstrap_seed"]
+    )
     rows, per_question = [], {"id": data["ids"]}
     for p in read_json(ROOT / "transfer_policies.json")[config["cell"]]:
         scores = score_transfer(configs, config, "test", p, p["reader"])
@@ -563,22 +571,19 @@ def evaluate_transfers(configs, config):
 
 
 def gpu_sample():
-    output = subprocess.check_output(
-        ["nvidia-smi", "--query-compute-apps=pid,process_name", "--format=csv,noheader"],
-        text=True,
-        timeout=10,
-    )
-    others = [
-        line.strip()
-        for line in output.splitlines()
-        if line.strip() and int(line.split(",")[0]) != os.getpid()
-    ]
+    gpu_uuid = selected_gpu_uuid()
+    others = [row for row in gpu_processes(gpu_uuid) if row["pid"] != os.getpid()]
     utilization = subprocess.check_output(
-        ["nvidia-smi", "--query-gpu=utilization.gpu,memory.used", "--format=csv,noheader"],
+        ["nvidia-smi", "--id", gpu_uuid, "--query-gpu=utilization.gpu,memory.used", "--format=csv,noheader"],
         text=True,
         timeout=10,
     ).strip()
-    return {"at": timestamp(), "other_processes": others, "utilization_and_memory": utilization}
+    return {
+        "at": timestamp(),
+        "gpu_uuid": gpu_uuid,
+        "other_processes": others,
+        "utilization_and_memory": utilization,
+    }
 
 
 class GpuMonitor:
@@ -668,6 +673,7 @@ def live_execute(config, backend, policy, row):
 def latency(config, backend):
     global_gate()
     path = run_location(config, "results", "raw", "latency.jsonl")
+    response_count = config["data"]["latency_size"] * 4
     complete = run_location(config, "results", "latency_complete.json")
     if complete.exists():
         assert read_json(complete)["raw_sha256"] == file_hash(path)
@@ -718,18 +724,20 @@ def latency(config, backend):
                 append_jsonl(path, result)
                 done[(row["id"], name)] = result
                 progress(config["cell"], "latency", "responses", len(done))
-                emit("latency", config["cell"], done=len(done), total=400, method=name)
+                emit("latency", config["cell"], done=len(done), total=response_count, method=name)
     monitor.check()
     frame = pd.DataFrame(read_jsonl(path))
-    assert len(frame) == 400
+    assert len(frame) == response_count
     save_table(
         config,
-        "e4_latency_per_question",
+        "latency_per_question",
         frame.drop(columns=["raw_output", "generated_token_ids", "thinking_segment", "final_answer_segment"]),
     )
     ids = [r["id"] for r in questions(config, "latency")]
     pivot = frame.pivot(index="id", columns="method", values="end_to_end_seconds").loc[ids]
-    indices = bootstrap_indices(100, 2000, 2027)
+    indices = bootstrap_indices(
+        len(ids), config["statistics"]["bootstrap_samples"], config["statistics"]["bootstrap_seed"]
+    )
     baseline = pivot["always_thinking"].to_numpy()
     summary = []
     for name, group in frame.groupby("method"):
@@ -738,9 +746,10 @@ def latency(config, backend):
         summary.append(
             {
                 "method": name,
-                "questions": 100,
+                "questions": len(ids),
                 "mean_seconds": float(times.mean()),
                 "median_seconds": float(np.median(times)),
+                "mean_generation_seconds": float(group.generation_seconds.mean()),
                 "accuracy": float(group.correct.mean()),
                 "mean_tokens": float(group.token_count.mean()),
                 "mean_routing_ms": float(1000 * group.routing_seconds.mean()),
@@ -751,8 +760,10 @@ def latency(config, backend):
                 "routing_mismatches": int((~group.routing_matches_cache).sum()),
             }
         )
-    save_table(config, "e4_latency_summary", summary)
-    write_json(complete, {"raw_sha256": file_hash(path), "responses": 400, "completed_at": timestamp()})
+    save_table(config, "latency_summary", summary)
+    write_json(
+        complete, {"raw_sha256": file_hash(path), "responses": response_count, "completed_at": timestamp()}
+    )
 
 
 def audit_cell(config, backend):
@@ -799,7 +810,7 @@ def report_and_archive(configs):
     combined = []
     for cell in CELLS:
         config = configs[cell]
-        frame = pd.read_csv(run_location(config, "results", "tables", "e2_selected_policies.csv"))
+        frame = pd.read_csv(run_location(config, "results", "tables", "selected_policies.csv"))
         frame.insert(0, "cell", cell)
         combined.append(frame)
     pd.concat(combined, ignore_index=True).to_csv(ROOT / "comparison.csv", index=False)
@@ -844,8 +855,33 @@ def report_and_archive(configs):
         for path in [*paths, ROOT / "artifact_manifest.json"]:
             bundle.add(path, arcname=str(path))
     write_json(
-        archive.with_name(archive.name + ".manifest.json"), {"archive": str(archive), "sha256": file_hash(archive)}
+        archive.with_name(archive.name + ".manifest.json"),
+        {"archive": str(archive), "sha256": file_hash(archive)},
     )
+
+
+def prepare_source_router(configs):
+    """Build or reuse the GSM8K source router with the original 2,000/500 split."""
+    import torch
+
+    from .extract_features import extract
+    from .run_modes import generate_split
+
+    source = source_gsm(configs, "qwen")
+    if manifest_path(source).exists():
+        verify_manifest(source)
+        return
+    emit("source_router_training", "qwen-gsm8k")
+    backend = generate_split(source, "train", ("nonthinking",))
+    generate_split(source, "validation", MODES, backend=backend)
+    del backend
+    gc.collect()
+    torch.cuda.empty_cache()
+    extract(source, ("train", "validation"))
+    gc.collect()
+    torch.cuda.empty_cache()
+    train(source)
+    select(source)
 
 
 def run():
@@ -866,7 +902,9 @@ def run():
     if STATE.get("state") == "COMPLETE":
         global_gate()
         return
+    selected_gpu()
     emit("initialization")
+    prepare_source_router(configs)
     # All source and target training/validation work precedes every test output.
     if not (ROOT / "policy_freeze.json").exists():
         for model in MODELS:
@@ -907,7 +945,7 @@ def run():
             features(config, "test", backend)
             emit("evaluation", config["cell"])
             audit_cell(config, backend)
-            evaluate(config, experiments=("e1", "e2"))
+            evaluate(config, analyses=("modes", "routing"))
             if config["cell"] != REFERENCE:
                 evaluate_transfers(configs, config)
                 latency(config, backend)
@@ -927,22 +965,53 @@ def run():
 
 
 def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--prepare-only", action="store_true")
+    parser = argparse.ArgumentParser(__doc__)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--prepare-only", action="store_true")
+    mode.add_argument(
+        "--smoke-test", action="store_true", help="Check every model and dataset on one question"
+    )
+
     args = parser.parse_args()
+    if args.smoke_test:
+        from .smoke import check_generalization
+
+        check_generalization()
+        return
     ROOT.mkdir(parents=True, exist_ok=True)
+
+    def interrupted(signum, frame):
+        raise SystemExit(128 + signum)
+
+    previous_handler = signal.signal(signal.SIGTERM, interrupted)
     with writer_lock(ROOT / "job"):
         try:
             if args.prepare_only:
-                configs = prepare(preflight=False)
-                print(json.dumps({"prepared": list(configs), "fresh_responses": sum(configs[c]["data"]["test_size"] for c in [REFERENCE, *CELLS]) * 2, "live_responses": len(CELLS) * 400}))
+                configs = prepare()
+                manifest = read_json(ROOT / "batch_manifest.json")
+                print(
+                    json.dumps(
+                        {
+                            "prepared": list(configs),
+                            "generation_responses": manifest["generation_total"],
+                            "source_training_responses": manifest["source_generation_total"],
+                            "live_responses": manifest["latency_total"],
+                        }
+                    )
+                )
             else:
                 run()
         except BaseException as exc:
-            STATE.update(state="FAILED", updated_utc=timestamp(), reason=f"{type(exc).__name__}: {exc}")
+            STATE.update(
+                state="INTERRUPTED" if isinstance(exc, (KeyboardInterrupt, SystemExit)) else "FAILED",
+                updated_utc=timestamp(),
+                reason=f"{type(exc).__name__}: {exc}",
+            )
             write_json(ROOT / "status.json", STATE)
             traceback.print_exc()
             raise
+        finally:
+            signal.signal(signal.SIGTERM, previous_handler)
 
 
 if __name__ == "__main__":
